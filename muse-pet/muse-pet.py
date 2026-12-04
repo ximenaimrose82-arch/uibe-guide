@@ -1,26 +1,31 @@
 # -*- coding: utf-8 -*-
 """
-Muse 桌宠 v1.1 — Windows 常驻置顶小窗口
+Muse 桌宠 v1.2 — Windows 常驻置顶小窗口
 ================================================
 作用：用户在电脑上切屏干活时，也能看到 Muse 的新消息提醒。
 
 工作原理
 --------
-- 本脚本每 30 秒读一次 GitHub 上的信号文件 notify.json（公开仓库，
-  raw.githubusercontent.com 直链，无需任何账号、密码、token）。
-- 信号文件里只有 {"updated_at": "ISO时间", "title": "有新消息"}，
-  不含任何敏感内容。
-- 信号时间戳比本地已读时间戳新 -> 红点提醒；点一下打开 Muse 网页版，
-  同时把已读时间戳更新为信号时间，回到待命状态。
+- 本脚本每 90 秒读一次 GitHub API 上的信号文件 notify.json（公开仓库，
+  api.github.com 直链，无需任何账号、密码、token；raw.githubusercontent.com
+  在用户电脑上 TLS 握手超时，v1.0/v1.1 的直链走不通，故 v1.2 改走 API）。
+- API 响应 JSON 里有 "sha"（文件 blob SHA）；只用 sha 做比较：
+  sha 变了 = 有新信号。标题恒为"有新消息"，不解析文件内容。
+- 条件请求省额度：每次请求带 If-None-Match: <上次 200 返回的 ETag>；
+  304 表示无变化（不计入限额），200 表示文件变了，取新 sha、存新 ETag。
+  未登录 API 限额 60 次/小时，90 秒轮询只有 40 次/小时，安全。
+- 点一下打开 Muse 网页版，同时把已读 sha 记为当前信号 sha，回到待命状态。
 
 运行环境：Windows + Python 3（tkinter 是标准库，Windows 版 Python 自带）。
 启动后是一个无边框圆角胶囊小条，始终置顶，可拖动换位置。
 右键菜单：暂停通知 / 恢复通知、声音开 / 关、退出。
+连续 3 次轮询失败后显示"离线"（灰点），下次成功自动恢复。
 
 v1.1 改版（2026-12-04）：150x36 深色圆角胶囊（原来 250x68 浅灰方角卡片），
-字号 10pt、圆点 10px；逻辑与 v1.0 完全一致。
-圆角实现：overrideredirect + attributes("-transparentcolor")，
+字号 10pt、圆点 10px。圆角实现：overrideredirect + attributes("-transparentcolor")，
 Canvas 上画圆角矩形，其余部分透明。
+v1.2 改版（2026-12-04）：信号源由 raw 直链改成 GitHub API + ETag 条件请求，
+轮询 30 秒改 90 秒，新增离线提示；外观与交互与 v1.1 完全一致。
 """
 
 import json
@@ -28,9 +33,9 @@ import os
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import webbrowser
-from datetime import datetime, timezone
 
 try:
     import winsound
@@ -43,12 +48,13 @@ except Exception as exc:  # pragma: no cover
     sys.exit("tkinter 不可用: %s" % exc)
 
 # ---- 配置（改这里即可，不用动逻辑）----
-SIGNAL_URL = ("https://raw.githubusercontent.com/ximenaimrose82-arch/"
-              "uibe-guide/main/muse-pet/notify.json")
+SIGNAL_URL = ("https://api.github.com/repos/ximenaimrose82-arch/"
+              "uibe-guide/contents/muse-pet/notify.json")
 MUSE_URL = "https://muse.ai"
-POLL_SECONDS = 30
+POLL_SECONDS = 90
 WIN_W, WIN_H = 150, 36
 MARGIN_X, MARGIN_Y = 16, 56  # 距屏幕右、下边缘的距离
+OFFLINE_AFTER_FAILURES = 3   # 连续失败几次后显示"离线"
 
 # ---- 颜色 ----
 TRANSPARENT = "#ff00ff"  # 透明色（不参与绘制，仅用于抠出圆角）
@@ -56,6 +62,8 @@ IDLE_BG = "#222222"
 IDLE_DOT = "#2ecc71"
 PAUSED_BG = "#3a3a3a"
 PAUSED_DOT = "#999999"
+OFFLINE_BG = "#3a3a3a"
+OFFLINE_DOT = "#999999"
 ALERT_BG_A = "#2b2b2b"
 ALERT_BG_B = "#4a201c"
 ALERT_DOT = "#e74c3c"
@@ -63,21 +71,10 @@ TEXT_COLOR = "#ffffff"
 FONT = ("Microsoft YaHei", 10, "bold")
 
 
-def parse_time(text):
-    """解析 ISO 8601 时间；失败返回 None。无时区时按 UTC 计。"""
-    if not text or not isinstance(text, str):
-        return None
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
-def now_iso():
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+def _is_sha(text):
+    """40 位十六进制 blob SHA 才认；旧格式的 ISO 时间戳直接不要。"""
+    return (isinstance(text, str) and len(text) == 40
+            and all(c in "0123456789abcdef" for c in text.lower()))
 
 
 class Pet:
@@ -89,10 +86,11 @@ class Pet:
         self.state_path = state_path or os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
             "muse-pet-state.json")
-        self.state = "idle"          # idle | alert | paused
-        self.signal_time = None      # 最近一次读到的信号时间
-        self.signal_title = "有新消息"
-        self.last_seen = None        # 本地已读时间戳
+        self.state = "idle"          # idle | alert | paused | offline
+        self.signal_sha = None       # 最近一次读到的信号 sha
+        self.last_seen_sha = None    # 本地已读的信号 sha
+        self.etag = None             # 上次 200 响应返回的 ETag
+        self._fail_count = 0         # 连续轮询失败次数
         self.paused = False
         self.sound = True
         self._blink_phase = False
@@ -107,7 +105,13 @@ class Pet:
         try:
             with open(self.state_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            self.last_seen = parse_time(data.get("last_seen"))
+            sha = data.get("last_seen_sha")
+            if _is_sha(sha):
+                self.last_seen_sha = sha.lower()
+            # 旧格式的 last_seen 是 ISO 时间戳，直接忽略，不做迁移
+            etag = data.get("etag")
+            if isinstance(etag, str) and etag:
+                self.etag = etag
             self.paused = bool(data.get("paused", False))
             self.sound = bool(data.get("sound", True))
         except Exception:
@@ -116,7 +120,8 @@ class Pet:
     def _save_state(self):
         try:
             data = {
-                "last_seen": self.last_seen.isoformat() if self.last_seen else None,
+                "last_seen_sha": self.last_seen_sha,
+                "etag": self.etag,
                 "paused": self.paused,
                 "sound": self.sound,
             }
@@ -181,6 +186,12 @@ class Pet:
         self._set_colors(PAUSED_BG, PAUSED_DOT)
         self.canvas.itemconfig(self._text_id, text="已暂停")
 
+    def _show_offline(self):
+        self.state = "offline"
+        self._blink_phase = False
+        self._set_colors(OFFLINE_BG, OFFLINE_DOT)
+        self.canvas.itemconfig(self._text_id, text="离线")
+
     def _show_alert(self, title):
         if self.state != "alert":
             self.state = "alert"
@@ -214,34 +225,76 @@ class Pet:
 
     # ---------- 信号轮询 ----------
     def _fetch_signal(self):
-        """返回 (signal_time, title)；失败返回 (None, None)。"""
-        url = self.signal_url + ("&" if "?" in self.signal_url else "?") \
-            + "t=%d" % int(time.time())
+        """读 GitHub API 上的信号文件，只比 sha。
+
+        返回 (status, sha, etag)：
+        - ("changed", sha, etag)：200，文件变了
+        - ("unchanged", None, None)：304，无变化
+        - ("error", None, None)：异常或非 200/304 状态（含 403 限流）
+        """
+        headers = {"User-Agent": "muse-pet/1.2",
+                   "Accept": "application/vnd.github+json"}
+        if self.etag:
+            headers["If-None-Match"] = self.etag
+        req = urllib.request.Request(self.signal_url, headers=headers)
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "muse-pet/1.0"})
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+                return "changed", data.get("sha"), resp.headers.get("ETag")
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                return "unchanged", None, None
+            return "error", None, None
         except Exception:
-            return None, None
-        return parse_time(data.get("updated_at")), data.get("title") or "有新消息"
+            return "error", None, None
 
     def poll_once(self):
         """单次轮询并刷新状态；返回 'alert' / 'idle' / 'paused' / 'error'。"""
-        sig_time, title = self._fetch_signal()
-        if sig_time is None:
+        status, sha, etag = self._fetch_signal()
+        if status == "error":
+            self._fail_count += 1
+            if self._fail_count >= OFFLINE_AFTER_FAILURES:
+                self.root.after(0, self._show_offline)
             return "error"
-        self.signal_time = sig_time
-        self.signal_title = title
-        if self.last_seen is None:
-            # 首次运行：以当前信号为基线，不误报
-            self.last_seen = sig_time
-            self._save_state()
+        self._fail_count = 0
+        was_offline = (self.state == "offline")
+
+        if status == "changed":
+            if etag:
+                self.etag = etag
+            self.signal_sha = sha
+            if self.last_seen_sha is None:
+                # 首次运行 / 旧格式迁移：以当前 sha 为基线，不误报
+                self.last_seen_sha = sha
+                self._save_state()
+                if was_offline:
+                    self.root.after(0, self._show_idle)
+                return "idle"
+            if self.paused:
+                if was_offline:
+                    self.root.after(0, self._show_paused)
+                return "paused"
+            if sha != self.last_seen_sha:
+                self.root.after(0, lambda: self._show_alert("有新消息"))
+                return "alert"
+            if was_offline:
+                self.root.after(0, self._show_idle)
             return "idle"
+
+        # status == "unchanged" (304)：信号没变
         if self.paused:
+            if was_offline:
+                self.root.after(0, self._show_paused)
             return "paused"
-        if sig_time > self.last_seen:
-            self.root.after(0, lambda: self._show_alert(title))
+        if self.state == "alert":
             return "alert"
+        if (self.signal_sha is not None and self.last_seen_sha is not None
+                and self.signal_sha != self.last_seen_sha):
+            # 离线期间攒下的未读信号仍在，恢复后重新提醒
+            self.root.after(0, lambda: self._show_alert("有新消息"))
+            return "alert"
+        if was_offline:
+            self.root.after(0, self._show_idle)
         return "idle"
 
     def start_polling(self):
@@ -276,15 +329,17 @@ class Pet:
         self._drag = None
 
     def _on_click(self):
-        # 点开 Muse，同时把已读时间戳记到信号时间，清回待命
-        if self.signal_time is not None:
-            self.last_seen = self.signal_time
+        # 点开 Muse，同时把已读 sha 记到信号 sha，清回待命
+        if self.signal_sha is not None:
+            self.last_seen_sha = self.signal_sha
             self._save_state()
         try:
             webbrowser.open(MUSE_URL)
         except Exception:
             pass
-        if self.paused:
+        if self.state == "offline":
+            self._show_offline()  # 还离线着，点完仍显示离线
+        elif self.paused:
             self._show_paused()
         else:
             self._show_idle()
