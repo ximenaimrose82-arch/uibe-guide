@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Muse 桌宠 v1.0 — Windows 常驻置顶小窗口
+Muse 桌宠 v1.1 — Windows 常驻置顶小窗口
 ================================================
 作用：用户在电脑上切屏干活时，也能看到 Muse 的新消息提醒。
 
@@ -14,8 +14,13 @@ Muse 桌宠 v1.0 — Windows 常驻置顶小窗口
   同时把已读时间戳更新为信号时间，回到待命状态。
 
 运行环境：Windows + Python 3（tkinter 是标准库，Windows 版 Python 自带）。
-启动后是一个无边框小卡片，始终置顶，可拖动换位置。
+启动后是一个无边框圆角胶囊小条，始终置顶，可拖动换位置。
 右键菜单：暂停通知 / 恢复通知、声音开 / 关、退出。
+
+v1.1 改版（2026-12-04）：150x36 深色圆角胶囊（原来 250x68 浅灰方角卡片），
+字号 10pt、圆点 10px；逻辑与 v1.0 完全一致。
+圆角实现：overrideredirect + attributes("-transparentcolor")，
+Canvas 上画圆角矩形，其余部分透明。
 """
 
 import json
@@ -42,18 +47,20 @@ SIGNAL_URL = ("https://raw.githubusercontent.com/ximenaimrose82-arch/"
               "uibe-guide/main/muse-pet/notify.json")
 MUSE_URL = "https://muse.ai"
 POLL_SECONDS = 30
-WIN_W, WIN_H = 250, 68
+WIN_W, WIN_H = 150, 36
 MARGIN_X, MARGIN_Y = 16, 56  # 距屏幕右、下边缘的距离
 
 # ---- 颜色 ----
-IDLE_BG = "#f2f2f2"
+TRANSPARENT = "#ff00ff"  # 透明色（不参与绘制，仅用于抠出圆角）
+IDLE_BG = "#222222"
 IDLE_DOT = "#2ecc71"
-PAUSED_BG = "#e8e8e8"
+PAUSED_BG = "#3a3a3a"
 PAUSED_DOT = "#999999"
-ALERT_BG_A = "#ffe9e7"
-ALERT_BG_B = "#ffc9c4"
+ALERT_BG_A = "#2b2b2b"
+ALERT_BG_B = "#4a201c"
 ALERT_DOT = "#e74c3c"
-TEXT_COLOR = "#222222"
+TEXT_COLOR = "#ffffff"
+FONT = ("Microsoft YaHei", 10, "bold")
 
 
 def parse_time(text):
@@ -119,64 +126,71 @@ class Pet:
             pass
 
     # ---------- 界面 ----------
+    def _round_rect(self, x1, y1, x2, y2, r, **kw):
+        """Canvas 上画圆角矩形（smooth 多边形近似圆角）。"""
+        points = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+                  x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+                  x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+        return self.canvas.create_polygon(points, smooth=True, **kw)
+
     def _build_ui(self):
         r = self.root
         r.overrideredirect(True)
         r.attributes("-topmost", True)
-        r.configure(bg=IDLE_BG)
+        r.attributes("-transparentcolor", TRANSPARENT)
+        r.configure(bg=TRANSPARENT)
         r.geometry("%dx%d" % (WIN_W, WIN_H))
         r.update_idletasks()
         sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
         r.geometry("+%d+%d" % (sw - WIN_W - MARGIN_X, sh - WIN_H - MARGIN_Y))
 
-        self.frame = tk.Frame(r, bg=IDLE_BG)
-        self.frame.pack(fill="both", expand=True)
-        self.dot = tk.Canvas(self.frame, width=22, height=22,
-                             bg=IDLE_BG, highlightthickness=0)
-        self.dot.pack(side="left", padx=(14, 6), pady=10)
-        self._dot_id = self.dot.create_oval(3, 3, 19, 19, fill=IDLE_DOT,
-                                            outline=IDLE_DOT)
-        self.label = tk.Label(self.frame, text="待命", bg=IDLE_BG,
-                              fg=TEXT_COLOR,
-                              font=("Microsoft YaHei", 11, "bold"))
-        self.label.pack(side="left", pady=10)
+        self.canvas = tk.Canvas(r, width=WIN_W, height=WIN_H,
+                                bg=TRANSPARENT, highlightthickness=0)
+        self.canvas.pack()
+        # 圆角胶囊底（半径 = 高的一半，即药丸形）
+        self._bg_id = self._round_rect(0, 0, WIN_W, WIN_H, WIN_H // 2,
+                                       fill=IDLE_BG, outline=IDLE_BG)
+        # 圆点：直径 10px，居左，垂直居中
+        self._dot_id = self.canvas.create_oval(11, 13, 21, 23,
+                                               fill=IDLE_DOT, outline=IDLE_DOT)
+        # 文字
+        self._text_id = self.canvas.create_text(28, WIN_H // 2, text="待命",
+                                                fill=TEXT_COLOR, anchor="w",
+                                                font=FONT)
 
-        for w in (r, self.frame, self.dot, self.label):
+        for w in (r, self.canvas):
             w.bind("<ButtonPress-1>", self._on_press)
             w.bind("<B1-Motion>", self._on_drag)
             w.bind("<ButtonRelease-1>", self._on_release)
             w.bind("<Button-3>", self._on_right_click)
 
     def _set_colors(self, bg, dot_color):
-        self.root.configure(bg=bg)
-        self.frame.configure(bg=bg)
-        self.dot.configure(bg=bg)
-        self.dot.itemconfig(self._dot_id, fill=dot_color, outline=dot_color)
-        self.label.configure(bg=bg)
+        self.canvas.itemconfig(self._bg_id, fill=bg, outline=bg)
+        self.canvas.itemconfig(self._dot_id, fill=dot_color, outline=dot_color)
 
     # ---------- 状态切换 ----------
     def _show_idle(self):
         self.state = "idle"
         self._blink_phase = False
         self._set_colors(IDLE_BG, IDLE_DOT)
-        self.label.configure(text="待命")
+        self.canvas.itemconfig(self._text_id, text="待命")
 
     def _show_paused(self):
         self.state = "paused"
         self._blink_phase = False
         self._set_colors(PAUSED_BG, PAUSED_DOT)
-        self.label.configure(text="已暂停")
+        self.canvas.itemconfig(self._text_id, text="已暂停")
 
     def _show_alert(self, title):
         if self.state != "alert":
             self.state = "alert"
             self._blink_phase = False
             self._beep()
-        self.label.configure(text=title or "有新消息")
+        self.canvas.itemconfig(self._text_id, text=title or "有新消息")
         self._blink()
 
     def _blink(self):
-        """提醒状态下轻微闪烁；回到待命/暂停即停止。"""
+        """提醒状态下轻微闪烁（深色系内小幅变化）；回到待命/暂停即停止。"""
         if self.state != "alert":
             return
         self._blink_phase = not self._blink_phase
