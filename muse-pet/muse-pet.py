@@ -1,19 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-Muse 桌宠 v1.2 — Windows 常驻置顶小窗口
+Muse 桌宠 v1.3 — Windows 常驻置顶小窗口
 ================================================
 作用：用户在电脑上切屏干活时，也能看到 Muse 的新消息提醒。
 
 工作原理
 --------
 - 本脚本每 90 秒读一次 GitHub API 上的信号文件 notify.json（公开仓库，
-  api.github.com 直链，无需任何账号、密码、token；raw.githubusercontent.com
-  在用户电脑上 TLS 握手超时，v1.0/v1.1 的直链走不通，故 v1.2 改走 API）。
+  api.github.com 直链；raw.githubusercontent.com 在用户电脑上 TLS 握手超时，
+  v1.0/v1.1 的直链走不通，故 v1.2 改走 API）。
+- 未登录 API 限额只有 60 次/小时，且按共享 IP 计——用户电脑实测直连和走代理
+  都报 403 rate limit exceeded，故 v1.3 支持本地 token：启动时读同目录下的
+  github-token.txt（只读权限的 fine-grained token），有就带上
+  Authorization: Bearer <token> 请求头，额度变 5000 次/小时；文件不存在或
+  为空时不带该请求头，按未登录访问。token 只存在用户电脑本地文件里，
+  绝不写进脚本、不进 git、不打印、不记日志。
 - API 响应 JSON 里有 "sha"（文件 blob SHA）；只用 sha 做比较：
   sha 变了 = 有新信号。标题恒为"有新消息"，不解析文件内容。
 - 条件请求省额度：每次请求带 If-None-Match: <上次 200 返回的 ETag>；
   304 表示无变化（不计入限额），200 表示文件变了，取新 sha、存新 ETag。
-  未登录 API 限额 60 次/小时，90 秒轮询只有 40 次/小时，安全。
 - 点一下打开 Muse 网页版，同时把已读 sha 记为当前信号 sha，回到待命状态。
 
 运行环境：Windows + Python 3（tkinter 是标准库，Windows 版 Python 自带）。
@@ -26,6 +31,8 @@ v1.1 改版（2026-12-04）：150x36 深色圆角胶囊（原来 250x68 浅灰�
 Canvas 上画圆角矩形，其余部分透明。
 v1.2 改版（2026-12-04）：信号源由 raw 直链改成 GitHub API + ETag 条件请求，
 轮询 30 秒改 90 秒，新增离线提示；外观与交互与 v1.1 完全一致。
+v1.3 改版（2026-12-04）：支持本地 token 文件 github-token.txt（只读），
+解决未登录 API 限流 403；其余与 v1.2 完全一致。
 """
 
 import json
@@ -77,6 +84,17 @@ def _is_sha(text):
             and all(c in "0123456789abcdef" for c in text.lower()))
 
 
+def _load_token(base_dir):
+    """读同目录下的 github-token.txt，去掉首尾空白后返回；文件不存在、
+    为空或读失败时返回空字符串。token 只放内存，绝不打印、不记日志。"""
+    try:
+        with open(os.path.join(base_dir, "github-token.txt"),
+                  "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
 class Pet:
     def __init__(self, root, signal_url=SIGNAL_URL, state_path=None,
                  poll_seconds=POLL_SECONDS):
@@ -90,6 +108,7 @@ class Pet:
         self.signal_sha = None       # 最近一次读到的信号 sha
         self.last_seen_sha = None    # 本地已读的信号 sha
         self.etag = None             # 上次 200 响应返回的 ETag
+        self.token = _load_token(os.path.dirname(os.path.abspath(__file__)))
         self._fail_count = 0         # 连续轮询失败次数
         self.paused = False
         self.sound = True
@@ -232,8 +251,11 @@ class Pet:
         - ("unchanged", None, None)：304，无变化
         - ("error", None, None)：异常或非 200/304 状态（含 403 限流）
         """
-        headers = {"User-Agent": "muse-pet/1.2",
+        headers = {"User-Agent": "muse-pet/1.3",
                    "Accept": "application/vnd.github+json"}
+        if self.token:
+            # 本地 token 文件有内容才带；无 token 时按未登录访问
+            headers["Authorization"] = "Bearer " + self.token
         if self.etag:
             headers["If-None-Match"] = self.etag
         req = urllib.request.Request(self.signal_url, headers=headers)
